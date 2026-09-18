@@ -1,54 +1,164 @@
-# Merchants API
+# Overview
 
-Merchants API is a FastAPI-based backend that processes payment transactions, manages refunds, tracks double-entry ledger accounts, and delivers signed webhook events to registered merchant endpoints.
+A FastAPI backend that models the core surface of a payment processor: payment intents, refunds, a double-entry ledger, and webhook event delivery, scoped per merchant behind API key authentication. Built to practice the patterns real payment infrastructure relies on — idempotency, explicit state machines, at-least-once webhook delivery, and auditable accounting — rather than a simple "charge a card" CRUD demo.
 
-## What this project does
+## What it does
 
-- Accepts API-key-authenticated requests from merchants
-- Creates and captures payment intents with idempotency protection
-- Applies real-time risk scoring and velocity checks before processing payments
-- Issues and tracks refunds against captured payment intents
-- Maintains a double-entry ledger with accounts, entries, and postings
-- Emits structured events and delivers them to merchant webhook endpoints with exponential-backoff retries
-- Exposes Prometheus-compatible metrics and structured JSON logs per request
+Merchants authenticate with an API key and create **payment intents**, which move through an explicit lifecycle (`requires_payment_method` → `requires_capture` → `succeeded`, or `canceled`) rather than a single boolean "paid" flag. Refunds follow the same pattern against an existing payment intent. Every state change is mirrored into a **double-entry ledger** so account balances stay auditable, and into **webhook dispatches** so external systems can be notified asynchronously, with delivery attempts, retry timing, and status tracked per dispatch. An admin-scoped API key tier gates risk review and flagging operations separately from normal merchant operations.
 
-## Backend concepts covered
+- Payment intent lifecycle: create, confirm, capture, cancel, flag/review
+- Refund lifecycle: create, confirm, decline, cancel, flag/review
+- Idempotency-key support on payment and refund creation
+- Double-entry ledger with per-account balance and entry history
+- Webhook endpoints with dispatch → delivery separation and retry metadata (`attempt_number`, `next_retry_at`)
+- Merchant-scoped vs admin-scoped API key authorization
+- Risk summary aggregation across merchants (admin-only)
+- Request-tracking HTTP middleware and a health/metrics route
 
-- FastAPI application structure with modular APIRouters
-- RESTful route design with JSON request/response handling
-- API key authentication with hashed key storage and admin/merchant role separation
-- SQLAlchemy ORM modeling with relationships, foreign keys, and column properties
-- Idempotency key enforcement to prevent duplicate payment and refund creation
-- Risk scoring and merchant velocity-window rate limiting
-- Double-entry ledger design with accounts, entries, and postings
-- Event-driven webhook dispatch with signed payloads and retry scheduling
-- Pydantic schema validation for all request and response bodies
-- Structured logging with per-request context injection
-- In-process Prometheus-style metrics collection and `/metrics` exposition
-- Database migration scaffolding with Alembic
-- PostgreSQL integration via SQLAlchemy and JSONB columns for flexible payload storage
+## Why these design choices
 
-## Project structure
+- **Idempotency keys on payment/refund creation** — retried requests (network blips, client retries) must not create duplicate charges or refunds. Accepting an idempotency key and keying creation off it is the same approach real payment APIs use to make "at-least-once" client behavior safe.
+- **Explicit state machines instead of a status boolean** — a payment intent moving through `requires_payment_method → requires_capture → succeeded` (or `canceled`) makes invalid transitions easy to reject and makes the audit trail of *how* a payment resolved explicit, not just *that* it did.
+- **Dispatch/delivery separation for webhooks** — a dispatch represents "this event needs to go out"; a delivery represents one attempt to send it. Splitting these lets failed deliveries retry independently (`attempt_number`, `next_retry_at`) without losing the original dispatch record, which is how at-least-once webhook delivery is handled in production systems.
+- **Double-entry ledger over a single balance field** — recording postings per entry rather than mutating a balance directly means every balance is derivable from its entry history, which is the standard way to keep financial state auditable and to catch drift or bugs.
+- **Admin vs merchant API key scopes** — operations like flagging a payment, reviewing risk, or viewing a cross-merchant risk summary are deliberately gated behind a separate admin key tier, so a compromised merchant key can't escalate into review/approval actions.
 
-```
+## Tech stack
+
+**Backend:** Python, FastAPI, SQLAlchemy, Alembic
+**Infra:** PostgreSQL, Docker / docker-compose
+**Auth:** API key authentication (hashed at rest), merchant- and admin-scoped
+**Testing:** pytest
+
+## Architecture
+
+```text
 app/
-├── api/
-│   └── routes/        # Route handlers: payments, refunds, ledger, risk, webhooks, api_keys, timestamps
-├── auth/              # API key dependency and merchant identity resolution
-├── core/
-│   ├── config.py      # Settings loaded from environment
-│   ├── exceptions.py  # Custom exception types
-│   └── observability.py  # Structured logging, request-id context, and MetricsStore
-├── db/
-│   ├── database.py    # SQLAlchemy engine, session factory, and Base
-│   └── models/
-│       └── models.py  # ORM models: PaymentIntent, Refunds, Event, WebhookEndpoint,
-│                      #   WebhookDispatch, WebhookDelivery, LedgerAccount,
-│                      #   LedgerEntry, LedgerPosting, ApiKey
-├── schemas/           # Pydantic request/response schemas per domain
-├── services/          # Business logic: payment, refund, ledger, risk, dispatch, delivery, events
-├── tests/             # Pytest test suite
-└── main.py            # FastAPI application factory, middleware, and router registration
+├── routes/
+│   ├── payments.py     # Payment intent lifecycle endpoints
+│   ├── refunds.py       # Refund lifecycle endpoints
+│   ├── ledger.py         # Ledger accounts, entries, balances
+│   ├── webhooks.py       # Webhook endpoints, dispatches, deliveries
+│   ├── risk.py            # Admin risk summary
+│   ├── api_keys.py        # API key creation
+│   └── timestamps.py      # created_at / updated_at lookups
+├── models.py           # SQLAlchemy ORM models
+├── database.py          # Engine, SessionLocal, Base, get_db dependency
+└── main.py               # FastAPI app factory, middleware, health/metrics route
 
-alembic/               # Database migration scripts
+alembic/                # Database migration scripts
+tests/                  # Pytest test suite (contracts, basic, schemas)
+Dockerfile              # Container image definition
+docker-compose.yml      # Local development services (API + Postgres)
 ```
+
+### Request flow
+
+1. A merchant authenticates requests using an API key, sent per-request rather than via session.
+2. `main.py` registers an HTTP middleware that tracks each request from start to finish for metrics/observability.
+3. Merchant-scoped routes verify the API key's merchant ID matches the resource being accessed before performing any action.
+4. Admin-only routes (flag, review, risk summary) require an admin-scoped API key.
+5. State-changing operations on payment intents and refunds validate the current state before transitioning (e.g. only a `requires_capture` intent can be captured).
+6. Relevant state changes create ledger entries and enqueue webhook dispatches; dispatches are processed and tracked as individual delivery attempts with retry metadata.
+
+### Payments
+
+| Endpoint | Description |
+|---|---|
+| `POST /payments` | Create a payment intent (idempotency key required) |
+| `GET /payments` | List payment intents (filterable by status, currency, date range) |
+| `GET /payments/{id}` | Get a payment intent |
+| `POST /payments/{id}/confirm` | Confirm a payment intent |
+| `POST /payments/{id}/capture` | Capture a payment intent |
+| `POST /payments/{id}/cancel` | Cancel a payment intent |
+| `POST /payments/{id}/flag` | Flag a payment intent for review (admin) |
+| `POST /payments/{id}/review` | Review a flagged payment intent (admin) |
+| `GET /payments/flagged` | List flagged payment intents (admin) |
+| `GET /payments/{id}/transactions` | List transactions for a payment intent |
+| `GET /transactions` | List all transactions |
+
+### Refunds
+
+| Endpoint | Description |
+|---|---|
+| `POST /refunds` | Create a refund against a payment intent (idempotency key required) |
+| `GET /refunds` | List refunds (filterable by payment intent, status) |
+| `GET /refunds/{id}` | Get a refund |
+| `POST /refunds/{id}/confirm` | Confirm a refund |
+| `POST /refunds/{id}/decline` | Decline a refund |
+| `POST /refunds/{id}/cancel` | Cancel a refund |
+| `POST /refunds/{id}/flag` | Flag a refund for review |
+| `POST /refunds/{id}/review` | Review a flagged refund (admin) |
+| `GET /refunds/flagged` | List flagged refunds (admin) |
+
+### Ledger
+
+| Endpoint | Description |
+|---|---|
+| `POST /ledger/accounts` | Create a ledger account |
+| `GET /ledger/accounts` | List ledger accounts for a merchant |
+| `POST /ledger/entries` | Create a ledger entry (with postings) |
+| `GET /ledger/accounts/{id}/balance` | Get account balance |
+| `GET /ledger/accounts/{id}/entries` | List entries for an account |
+| `GET /ledger/merchants/{id}/balance-sheet` | Get a merchant's balance sheet |
+
+### Webhooks
+
+| Endpoint | Description |
+|---|---|
+| `POST /webhooks/endpoints` | Register a webhook endpoint |
+| `GET /webhooks/endpoints` | List webhook endpoints |
+| `PATCH /webhooks/endpoints/{id}` | Update a webhook endpoint |
+| `DELETE /webhooks/endpoints/{id}` | Delete a webhook endpoint |
+| `GET /webhooks/endpoints/{id}/deliveries` | List deliveries for an endpoint |
+| `GET /webhooks/dispatches` | List webhook dispatches (filterable by status) |
+| `GET /webhooks/dispatches/{id}` | Get a dispatch and its deliveries |
+| `GET /webhooks/deliveries` | List all webhook deliveries |
+| `POST /webhooks/dispatches/process` | Process pending dispatches |
+
+### Risk & API keys
+
+| Endpoint | Description |
+|---|---|
+| `GET /risk/summary` | Risk summary across merchants (admin) |
+| `POST /api-keys` | Create a new API key for a merchant |
+
+### Timestamps
+
+| Endpoint | Description |
+|---|---|
+| `GET /payments/{id}/created-at` | Get creation timestamp |
+| `GET /payments/{id}/updated-at` | Get last-updated timestamp |
+
+## Running locally
+
+```bash
+git clone https://github.com/dking1077/merchants-api.git
+cd merchants-api
+docker-compose up --build
+```
+
+`docker-compose.yml` starts the API and a PostgreSQL instance (`merchants` database), with data persisted in a named volume. Migrations run via Alembic:
+
+```bash
+alembic upgrade head
+```
+
+The API is served at `http://localhost:8000`.
+
+## Testing
+
+```bash
+pytest
+```
+
+Tests focus on the API response contract holding consistently across failure modes rather than checking status codes in isolation:
+
+- Unauthenticated or invalid API key requests return a consistent `401`/`403` response
+- Request validation failures (invalid amount, currency, or merchant ID) return a consistent `422` response with error details
+- Unknown routes return a consistent `404` response
+
+## Deployment
+
+- `Dockerfile` builds the container image
+- `docker-compose.yml` runs the API alongside PostgreSQL for local/dev use
