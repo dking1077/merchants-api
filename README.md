@@ -149,14 +149,16 @@ The API is served at `http://localhost:8000`.
 ## Testing
 
 ```bash
-pytest
+python3 -m pytest app/tests/ -v
 ```
 
-Tests focus on the API response contract holding consistently across failure modes rather than checking status codes in isolation:
+Tests cover core business logic, safety guardrails, and system behavior:
 
-- Unauthenticated or invalid API key requests return a consistent `401`/`403` response
-- Request validation failures (invalid amount, currency, or merchant ID) return a consistent `422` response with error details
-- Unknown routes return a consistent `404` response
+- Payments & Risk: Idempotency replays, rate limits (429), high-value auto-flagging, partial captures, and thread safety.
+- Refunds: Captured-funds verification and refund ceiling caps (409).
+- Ledger: Duplicate prevention, balance derivations, and full payment-to-refund net-zero balance invariants.
+- Webhooks: HMAC signature verification, delivery tracking, and retry backoff timing.
+- Observability: /health and /metrics endpoints, request tracing, and admin risk summaries.
 
 ## Deployment
 
