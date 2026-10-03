@@ -1,6 +1,6 @@
 # Overview
 
-A FastAPI backend that models the core surface of a payment processor: payment intents, refunds, a double-entry ledger, and webhook event delivery, scoped per merchant behind API key authentication. Built to practice the patterns real payment infrastructure relies on — idempotency, explicit state machines, at-least-once webhook delivery, and auditable accounting — rather than a simple "charge a card" CRUD demo.
+A FastAPI backend that models the core surface of a payment processor: payment intents, refunds, a double-entry ledger, and webhook event delivery, scoped per merchant behind API key authentication. Built to practice the patterns real payment infrastructure relies on — idempotency, explicit state machines, at-least-once webhook delivery, and auditable accounting.
 
 ## What it does
 
