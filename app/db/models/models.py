@@ -1,7 +1,7 @@
 from __future__ import annotations
 from datetime import datetime, timezone
 import uuid
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text, func, select
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import column_property
 from app.db.database import Base
@@ -9,6 +9,7 @@ from app.db.database import Base
 
 class PaymentIntent(Base):
     __tablename__ = "payment_intents"
+    __table_args__ = (UniqueConstraint("merchant_id", "idempotency_key", name="uq_payment_intents_merchant_idempotency"),)
 
     id = Column(String, primary_key=True, index=True)
     merchant_id = Column(String, nullable=False, index=True)
@@ -17,7 +18,7 @@ class PaymentIntent(Base):
     risk_score = Column(Integer, nullable=False, default=0)
     currency = Column(String(3), nullable=False)
     status = Column(String, nullable=False)
-    idempotency_key = Column(String, unique=True, nullable=True)
+    idempotency_key = Column(String, nullable=True)
     is_flagged = Column(Boolean, default=False, nullable=False)
     review_status = Column(String, nullable=True)
     review_reason = Column(Text, nullable=True)
@@ -32,6 +33,7 @@ class PaymentIntent(Base):
 
 class Refunds(Base):
     __tablename__ = "refunds"
+    __table_args__ = (UniqueConstraint("merchant_id", "idempotency_key", name="uq_refunds_merchant_idempotency"),)
 
     id = Column(
         String,
@@ -45,7 +47,7 @@ class Refunds(Base):
     payment_intent_id = Column(String, ForeignKey("payment_intents.id"), nullable=False)
     amount = Column(Integer, nullable=False)
     status = Column(String, nullable=False)
-    idempotency_key = Column(String, unique=True, nullable=True)
+    idempotency_key = Column(String, nullable=True)
     is_flagged = Column(Boolean, default=False, nullable=False)
     review_status = Column(String, nullable=True)
     review_reason = Column(Text, nullable=True)

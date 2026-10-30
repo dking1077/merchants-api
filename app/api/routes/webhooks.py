@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 import secrets
 import uuid
-from app.auth.dependencies import require_api_key
+from app.auth.dependencies import require_admin_api_key, require_api_key
 from app.db.database import get_db
 from app.db.models import WebhookDelivery, WebhookDispatch, WebhookEndpoint
 from app.schemas.webhook_schemas import (
@@ -140,6 +140,6 @@ def list_webhook_deliveries(db: Session = Depends(get_db), api_key=Depends(requi
 
 
 @router.post("/dispatches/process")
-def process_dispatches(db: Session = Depends(get_db)):
-    process_pending_dispatches(db)
-    return {"message": "dispatches processed"}
+def process_dispatches(db: Session = Depends(get_db), api_key=Depends(require_admin_api_key)):
+    processed = process_pending_dispatches(db)
+    return {"message": "dispatches processed", "processed": processed}

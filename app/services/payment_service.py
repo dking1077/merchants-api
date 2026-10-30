@@ -1,6 +1,7 @@
 from __future__ import annotations
 import uuid
 from datetime import datetime
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.exceptions import InvalidPaymentIntentStateError, PaymentIntentNotFoundError
@@ -13,17 +14,21 @@ from app.services.ledger_service import create_ledger_entry
 from app.services.risk_service import calculate_risk_score, enforce_velocity_limit
 
 
+def _find_by_idempotency_key(db: Session, merchant_id: str, idempotency_key: str) -> PaymentIntent | None:
+    return (
+        db.query(PaymentIntent)
+        .filter(
+            PaymentIntent.idempotency_key == idempotency_key,
+            PaymentIntent.merchant_id == merchant_id,
+        )
+        .first()
+    )
+
+
 def create_payment_intent(db: Session, amount: int, currency: str,
     merchant_id: str, idempotency_key: str | None = None) -> PaymentIntent:
     if idempotency_key:
-        existing = (
-            db.query(PaymentIntent)
-            .filter(
-                PaymentIntent.idempotency_key == idempotency_key,
-                PaymentIntent.merchant_id == merchant_id,
-            )
-            .first()
-        )
+        existing = _find_by_idempotency_key(db, merchant_id, idempotency_key)
         if existing:
             return existing
 
@@ -44,7 +49,15 @@ def create_payment_intent(db: Session, amount: int, currency: str,
         review_reason="auto_flagged_high_value" if is_flagged else None,
     )
     db.add(payment_intent)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        # a concurrent request with the same key won the insert, return its result
+        db.rollback()
+        existing = _find_by_idempotency_key(db, merchant_id, idempotency_key) if idempotency_key else None
+        if existing:
+            return existing
+        raise
 
     event = create_event(
         db=db,
@@ -66,15 +79,16 @@ def create_payment_intent(db: Session, amount: int, currency: str,
     return payment_intent
 
 
-def get_payment_intent(db: Session, payment_intent_id: str, merchant_id: str) -> PaymentIntent:
-    payment_intent = (
-        db.query(PaymentIntent)
-        .filter(
-            PaymentIntent.id == payment_intent_id,
-            PaymentIntent.merchant_id == merchant_id,
-        )
-        .first()
+def get_payment_intent(db: Session, payment_intent_id: str, merchant_id: str,
+    for_update: bool = False) -> PaymentIntent:
+    query = db.query(PaymentIntent).filter(
+        PaymentIntent.id == payment_intent_id,
+        PaymentIntent.merchant_id == merchant_id,
     )
+    if for_update:
+        # row lock so concurrent state changes on the same intent are serialised
+        query = query.with_for_update()
+    payment_intent = query.first()
     if not payment_intent:
         raise PaymentIntentNotFoundError(f"Payment intent {payment_intent_id} not found")
     return payment_intent
@@ -250,7 +264,7 @@ def review_payment_intent(
 
 
 def confirm_payment_intent(db: Session, payment_intent_id: str, merchant_id: str) -> PaymentIntent:
-    payment_intent = get_payment_intent(db, payment_intent_id, merchant_id)
+    payment_intent = get_payment_intent(db, payment_intent_id, merchant_id, for_update=True)
     if payment_intent.status == PaymentIntentStatus.canceled.value:
         raise InvalidPaymentIntentStateError(f"Cannot confirm canceled payment intent {payment_intent_id}")
     if payment_intent.status == PaymentIntentStatus.succeeded.value:
@@ -302,7 +316,7 @@ def _get_or_create_ledger_account(
 
 def capture_payment_intent(
     db: Session, payment_intent_id: str, merchant_id: str, amount: int | None = None) -> PaymentIntent:
-    payment_intent = get_payment_intent(db, payment_intent_id, merchant_id)
+    payment_intent = get_payment_intent(db, payment_intent_id, merchant_id, for_update=True)
     if payment_intent.status == PaymentIntentStatus.canceled.value:
         raise InvalidPaymentIntentStateError(f"Cannot capture canceled payment intent {payment_intent_id}")
     if payment_intent.status == PaymentIntentStatus.succeeded.value:
@@ -364,7 +378,7 @@ def capture_payment_intent(
 
 
 def cancel_payment_intent(db: Session, payment_intent_id: str, merchant_id: str) -> PaymentIntent:
-    payment_intent = get_payment_intent(db, payment_intent_id, merchant_id)
+    payment_intent = get_payment_intent(db, payment_intent_id, merchant_id, for_update=True)
     if payment_intent.status == PaymentIntentStatus.succeeded.value:
         raise InvalidPaymentIntentStateError(f"Cannot cancel succeeded payment intent {payment_intent_id}")
     if payment_intent.status == PaymentIntentStatus.canceled.value:

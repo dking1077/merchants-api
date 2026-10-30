@@ -34,6 +34,11 @@ RUN pip install --no-cache-dir --upgrade pip && \
 # Copy the rest of the application code into the container.
 COPY . .
 
+# Create an unprivileged user and run the app as that user instead of root.
+# If the app is ever compromised, the attacker doesn't get root in the container.
+RUN useradd --create-home --uid 10001 appuser && chown -R appuser /app
+USER appuser
+
 # Document that the container listens on port 8000.
 # This does not publish the port by itself; Docker Compose or docker run -p does that.
 EXPOSE 8000

@@ -1,6 +1,7 @@
 from __future__ import annotations
 import uuid
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.exceptions import PaymentIntentNotFoundError, RefundNotFoundError, RefundStateError
 from app.db.models import LedgerAccount, PaymentIntent, Refunds
@@ -84,6 +85,7 @@ def create_refund(db: Session, payment_intent_id: str, refund_amount: int,
             PaymentIntent.id == payment_intent_id,
             PaymentIntent.merchant_id == merchant_id,
         )
+        .with_for_update()
         .first()
     )
     if not payment_intent:
@@ -118,7 +120,21 @@ def create_refund(db: Session, payment_intent_id: str, refund_amount: int,
         review_reason=None,
     )
     db.add(refund)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        # a concurrent request with the same key won the insert, return its result
+        db.rollback()
+        existing = (
+            db.query(Refunds)
+            .filter(Refunds.idempotency_key == idempotency_key, Refunds.merchant_id == merchant_id)
+            .first()
+            if idempotency_key
+            else None
+        )
+        if existing:
+            return existing
+        raise
 
     event = create_event(
         db=db,
