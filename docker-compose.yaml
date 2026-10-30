@@ -42,22 +42,6 @@ services:
     # First run Alembic migrations, then start Uvicorn in auto-reload mode.
     command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
 
-  # Webhook delivery worker
-  # Polls for pending webhook dispatches and sends them with exponential backoff.
-  worker:
-    build: .
-    container_name: merchant-worker
-    restart: unless-stopped
-    command: python -m app.worker
-    environment:
-      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/merchants
-    # Wait for the app so migrations have already run.
-    depends_on:
-      postgres:
-        condition: service_healthy
-      app:
-        condition: service_started
-
   # PostgreSQL database service
   postgres:
     # Use the official PostgreSQL 16 image from Docker Hub.

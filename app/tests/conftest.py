@@ -1,5 +1,6 @@
 import hashlib
 import os
+import threading
 import uuid
 
 _TEST_DATABASE_URL = "sqlite:///:memory:"
@@ -31,12 +32,17 @@ engine = create_engine(
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
+# The in-memory DB shares one connection (StaticPool), so serialize access across threads.
+_db_lock = threading.RLock()
+
+
 def override_get_db():
-    db = TestingSessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+    with _db_lock:
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
 
 
 app.dependency_overrides[get_db] = override_get_db
