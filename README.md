@@ -14,7 +14,7 @@ Merchants authenticate with an API key and create **payment intents**, which mov
 - Webhook endpoints with HMAC-SHA256 signed payloads, dispatch → delivery separation, and retry metadata (`attempt_number`, `next_retry_at`)
 - Merchant-scoped vs admin-scoped API key authorization
 - Cursor-style pagination (`limit` / `starting_after`) on list endpoints
-- Request IDs, structured request logging, and a Prometheus-format `/metrics` endpoint
+- Request IDs, structured request logging, and a Prometheus `/metrics` endpoint
 - Database-checked `/health` endpoint
 - Environment-driven, validated configuration (Pydantic settings)
 
@@ -27,7 +27,7 @@ Merchants authenticate with an API key and create **payment intents**, which mov
 - **Double-entry ledger over a single balance field** — recording postings per entry rather than mutating a balance directly means every balance is derivable from its entry history, which is the standard way to keep financial state auditable and to catch drift or bugs.
 - **Risk controls in the payment path** — payments above a configurable threshold are flagged for manual review automatically, and a rolling-window velocity limit stops a runaway or abusive client before it creates a pile of intents.
 - **Admin vs merchant API key scopes** — operations like flagging, reviewing, or viewing a cross-merchant risk summary are gated behind a separate admin key tier, so a compromised merchant key can't escalate into review/approval actions. Keys are stored as SHA-256 hashes and the raw key is shown only once at creation.
-- **Hand-rolled Prometheus exposition** — request, error, and latency metrics are rendered in the Prometheus text format from an in-process store, with configurable histogram buckets validated at startup, so the service is scrapeable without extra dependencies.
+- **Prometheus metrics with bounded labels** — request counts and latency are recorded per route template with `prometheus_client`, and unmatched routes share one label so random URLs can't create new series. Histogram buckets are configurable and validated at startup.
 - **Settings validated at startup** — thresholds, velocity limits, and metric buckets come from environment variables and are checked on boot, so a bad configuration fails fast instead of misbehaving at runtime.
 
 ## Tech stack
@@ -35,7 +35,7 @@ Merchants authenticate with an API key and create **payment intents**, which mov
 **Backend:** Python, FastAPI, SQLAlchemy, Alembic, Pydantic settings, httpx
 **Infra:** PostgreSQL (SQLite fallback for local development), Docker / docker-compose, Uvicorn
 **Auth:** API key authentication (SHA-256 hashed at rest), merchant- and admin-scoped
-**Observability:** Request ID middleware, structured request logging, Prometheus-format metrics
+**Observability:** Request ID middleware, structured request logging, Prometheus metrics (`prometheus_client`)
 **Testing / CI:** pytest, pytest-cov, GitHub Actions (Python 3.12), Makefile targets
 
 ## Architecture
@@ -56,7 +56,7 @@ app/
 ├── core/
 │   ├── config.py          # Validated settings (env-driven)
 │   ├── exceptions.py      # Domain exceptions mapped to HTTP errors
-│   └── observability.py   # Request ID context, logging, Prometheus metrics store
+│   └── observability.py   # Request ID context, logging, Prometheus metrics
 ├── db/
 │   ├── database.py        # Engine, SessionLocal, Base, get_db dependency
 │   └── models/            # SQLAlchemy ORM models
@@ -85,7 +85,7 @@ requirements-dev.txt    # Test and coverage dependencies
 ### Request flow
 
 1. A merchant authenticates each request with an API key in the `Authorization` header, sent per-request rather than via session.
-2. `main.py` registers an HTTP middleware that assigns an `X-Request-ID`, times the request, records metrics keyed by method and route template, and logs the result.
+2. `main.py` registers an HTTP middleware that assigns an `X-Request-ID`, times the request, records Prometheus metrics by method, route template and status, and logs the result.
 3. Merchant-scoped routes verify the API key's merchant ID matches the resource being accessed before performing any action.
 4. Admin-only routes (flag, review, risk summary) require an admin-scoped API key.
 5. Payment creation checks the idempotency key, enforces the merchant velocity limit, and auto-flags payments above the high-value threshold.
@@ -166,7 +166,7 @@ Deliveries are sent with a 5s timeout, signed in the `X-Webhook-Signature` heade
 |---|---|
 | `GET /` | Basic liveness message |
 | `GET /health` | Checks database connectivity; returns 503 if unreachable |
-| `GET /metrics` | Prometheus text-format metrics |
+| `GET /metrics` | Prometheus metrics |
 
 ## Observability
 
@@ -174,12 +174,10 @@ Every request gets a UUID `X-Request-ID` response header, and that ID is attache
 
 | Metric | Type | Labels | Purpose |
 |--------|------|--------|---------|
-| `merchants_api_requests_total` | Counter | `method`, `path` | Requests per route |
-| `merchants_api_errors_total` | Counter | `method`, `path` | Responses with status ≥ 400 |
-| `merchants_api_request_latency_seconds_sum` / `_count` | Counter | `method`, `path` | Total latency and request count |
-| `merchants_api_request_latency_seconds_bucket` | Histogram | `method`, `path`, `le` | Latency distribution |
+| `merchants_api_requests_total` | Counter | `method`, `path`, `status` | Requests per route and status code |
+| `merchants_api_request_latency_seconds` | Histogram | `method`, `path` | Request latency distribution |
 
-Metrics are keyed by route template (e.g. `/v1/payment_intents/{payment_intent_id}`) to keep label cardinality bounded. Metrics are held in process memory, so they reset on restart and are per-instance.
+Paths are route templates (e.g. `/v1/payment_intents/{payment_intent_id}`), and requests that match no route are labelled `unmatched`. Metrics live in process memory, so they reset on restart and are per instance.
 
 ## Configuration
 

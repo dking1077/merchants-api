@@ -99,4 +99,4 @@ def test_metrics_route(client):
     client.get("/")
     metrics = client.get("/metrics")
     assert metrics.status_code == 200
-    assert 'merchants_api_requests_total{method="GET",path="/"}' in metrics.text
+    assert 'merchants_api_requests_total{method="GET",path="/",status="200"}' in metrics.text

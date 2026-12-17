@@ -3,19 +3,19 @@ from __future__ import annotations
 import time
 import uuid
 
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import text
 
 from app.api.routes import api_keys, ledger, payments, refunds, risk, timestamps, webhooks
 from app.core.config import settings
-from app.core.observability import MetricsStore, request_id_context, setup_logging
+from app.core.observability import LATENCY, REQUESTS, request_id_context, setup_logging
 from app.db.database import engine
 
 logger = setup_logging()
 
 app = FastAPI(title=settings.app_name)
-app.state.metrics = MetricsStore()
 
 
 @app.middleware("http")
@@ -23,19 +23,24 @@ async def request_context_middleware(request: Request, call_next):
     request_id = str(uuid.uuid4())
     token = request_id_context.set(request_id)
     started = time.perf_counter()
-
-    route_path = request.scope.get("route").path if request.scope.get("route") else request.url.path
-    route_key = f"{request.method} {route_path}"
+    status_code = 500
 
     try:
         response = await call_next(request)
         status_code = response.status_code
+        response.headers["X-Request-ID"] = request_id
+        return response
     except Exception:
-        status_code = 500
+        logger.exception("request_failed", extra={"method": request.method, "path": request.url.path})
+        raise
+    finally:
         latency = time.perf_counter() - started
-        app.state.metrics.observe(route_key, status_code, latency)
-        logger.exception(
-            "request_failed",
+        route = request.scope.get("route")
+        path = route.path if route else "unmatched"
+        REQUESTS.labels(request.method, path, str(status_code)).inc()
+        LATENCY.labels(request.method, path).observe(latency)
+        logger.info(
+            "request_complete",
             extra={
                 "method": request.method,
                 "path": request.url.path,
@@ -44,24 +49,6 @@ async def request_context_middleware(request: Request, call_next):
             },
         )
         request_id_context.reset(token)
-        raise
-
-    latency = time.perf_counter() - started
-    app.state.metrics.observe(route_key, status_code, latency)
-    response.headers["X-Request-ID"] = request_id
-
-    logger.info(
-        "request_complete",
-        extra={
-            "method": request.method,
-            "path": request.url.path,
-            "status_code": status_code,
-            "latency_ms": round(latency * 1000, 2),
-        },
-    )
-
-    request_id_context.reset(token)
-    return response
 
 
 @app.get("/")
@@ -84,10 +71,7 @@ def health_check():
 
 @app.get("/metrics")
 def metrics():
-    return PlainTextResponse(
-        app.state.metrics.render(),
-        media_type="text/plain; version=0.0.4",
-    )
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 for router, prefix, tags in [
